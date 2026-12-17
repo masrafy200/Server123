@@ -77,9 +77,9 @@ jobs:
 
       - name: APK বিল্ড
         working-directory: project
-        run: gradle assembleDebug --stacktrace --no-daemon
+        run: gradle assembleRelease --stacktrace --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
           name: PocketServer-APK
-          path: project/app/build/outputs/apk/debug/*.apk
+          path: project/app/build/outputs/apk/release/*.apk
