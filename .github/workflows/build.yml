@@ -1,1 +1,85 @@
+name: Build Pocket Server APK
+on:
+  workflow_dispatch:
+  push:
 
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ZIP আনজিপ করা
+        run: unzip -o PocketServer.zip -d project
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - uses: docker/setup-qemu-action@v3
+        with: { platforms: arm64 }
+
+      - name: box64 বিল্ড (arm64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross cmake
+          TAG=$(gh api repos/ptitSeb/box64/releases/latest -q .tag_name)
+          echo "box64 $TAG"
+          git clone --depth 1 --branch "$TAG" https://github.com/ptitSeb/box64.git
+          cmake -S box64 -B box64/build -DARM64=ON -DBOX32=OFF -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_ASM_COMPILER=aarch64-linux-gnu-gcc
+          cmake --build box64/build -j"$(nproc)"
+          DESTDIR="$PWD/boxout" cmake --install box64/build
+          test -f boxout/usr/local/bin/box64
+
+      - name: লিনাক্স rootfs তৈরি
+        run: |
+          set -euo pipefail
+          docker run --platform linux/arm64 --name rf ubuntu:24.04 bash -c \
+            "apt-get update && apt-get install -y --no-install-recommends libcurl4t64 libssl3t64 ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*"
+          curl -fL -o playitd https://github.com/playit-cloud/playit-agent/releases/download/v2.1.0/playit-linux-aarch64
+          chmod +x playitd
+          sudo cp playitd boxout/usr/local/bin/playitd
+          docker cp boxout/. rf:/
+          mkdir root
+          docker export rf | sudo tar -x -C root
+          sudo rm -rf root/dev root/proc root/sys root/.dockerenv
+          sudo mkdir root/dev root/proc root/sys
+          sudo chmod -R u+rwX root
+          mkdir -p project/app/src/main/assets
+          sudo tar -C root --hard-dereference --numeric-owner --owner=0 --group=0 -czf project/app/src/main/assets/rootfs.bin .
+          sudo chmod 644 project/app/src/main/assets/rootfs.bin
+          ls -lh project/app/src/main/assets/rootfs.bin
+
+      - name: proot আনা (Termux প্যাকেজ)
+        run: |
+          set -euo pipefail
+          BASE=https://packages.termux.dev/apt/termux-main
+          curl -fL -o Packages "$BASE/dists/stable/main/binary-aarch64/Packages"
+          mkdir termux
+          for p in proot libtalloc libandroid-shmem; do
+            F=$(awk -v p="$p" '$1=="Package:"{n=$2} $1=="Filename:" && n==p {print $2; exit}' Packages)
+            curl -fL -o "$p.deb" "$BASE/$F"
+            dpkg-deb -x "$p.deb" termux
+          done
+          U=termux/data/data/com.termux/files/usr
+          D=project/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$D"
+          cp "$U/bin/proot" "$D/libproot.so"
+          cp "$U/libexec/proot/loader" "$D/libproot-loader.so"
+          cp -L "$U/lib/libtalloc.so.2" "$D/libtalloc.so"
+          cp "$U/lib/libandroid-shmem.so" "$D/libandroid-shmem.so"
+          ls -l "$D"
+
+      - name: APK বিল্ড
+        working-directory: project
+        run: gradle assembleDebug --stacktrace --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketServer-APK
+          path: project/app/build/outputs/apk/debug/*.apk
